@@ -45,6 +45,13 @@ from urllib.parse import quote
 import h3
 from pymongo import MongoClient, UpdateOne, GEOSPHERE
 
+try:
+    from shapely.geometry import shape, mapping
+    from shapely import make_valid
+    from shapely.ops import unary_union
+except ImportError:  # solo el modo --divisiones la necesita
+    shape = None
+
 BASE_API = "https://guiaurbana.gmsantacruz.gob.bo/guiaurbana/public/api"
 H3_RES = 8          # misma resolución que gridCell (permite cruzar ruido/clima)
 TIMEOUT = 60
@@ -140,6 +147,37 @@ ENDPOINTS = [
     ("transporte", "transporte/90.2", "parada_mototaxi"),
 ]
 
+# ── División administrativa (--divisiones) ────────────────────────────────
+# (capa, endpoint, key, nombre visible, orden). Se agrupan igual que en el
+# menú Capas de statetty: distritos | limite | area_urbana | limites_conciliados
+DIVISIONES = [
+    ("distritos", "distrito/1",  "dm1",  "Distrito Urbano 1",              1),
+    ("distritos", "distrito/2",  "dm2",  "Distrito Urbano 2",              2),
+    ("distritos", "distrito/3",  "dm3",  "Distrito Urbano 3",              3),
+    ("distritos", "distrito/4",  "dm4",  "Distrito Urbano 4",              4),
+    ("distritos", "distrito/5",  "dm5",  "Distrito Urbano 5",              5),
+    ("distritos", "distrito/6",  "dm6",  "Distrito Urbano 6",              6),
+    ("distritos", "distrito/7",  "dm7",  "Distrito Urbano 7",              7),
+    ("distritos", "distrito/8",  "dm8",  "Distrito Urbano 8",              8),
+    ("distritos", "distrito/9",  "dm9",  "Distrito Urbano 9",              9),
+    ("distritos", "distrito/10", "dm10", "Distrito Urbano 10",            10),
+    ("distritos", "distrito/11", "dm11", "Distrito Urbano 11",            11),
+    ("distritos", "distrito/12", "dm12", "Distrito Urbano 12",            12),
+    ("distritos", "distrito/13", "dm13", "Distrito Urbano/Rural 13",      13),
+    ("distritos", "distrito/16", "dmi",  "Distrito Industrial",           14),
+    # en el menú de la guía dm14/dm15 van dentro de la sección Área Urbana
+    # (son los cascos urbanos de Paurito y Montero Hoyos, no distritos de la ciudad)
+    ("area_urbana", "distrito/17",   "area_urbana",    "Área Urbana",                                1),
+    ("area_urbana", "distrito/14",   "dm14",           "Área Urbana Paurito (DM 14)",                2),
+    ("area_urbana", "distrito/15",   "dm15",           "Área Urbana Montero Hoyos (DM 15)",          3),
+    ("area_urbana", "areaUrbana/1",  "area_urbana_p1", "Ampliación Área Urbana Polígono 1 (Norte)",  4),
+    ("area_urbana", "areaUrbana/2",  "area_urbana_p2", "Ampliación Área Urbana Polígono 2",          5),
+    ("area_urbana", "areaUrbana/3",  "area_urbana_p3", "Ampliación Área Urbana Polígono 3",          6),
+    ("limite", "distrito/18", "limite_jurisdiccional", "Límite Jurisdiccional (Ley 54/2015)", 1),
+    ("limites_conciliados", "distritoLimite/c", "limite_cotoca",     "Límite conciliado SCZ–Cotoca",      1),
+    ("limites_conciliados", "distritoLimite/g", "limite_laguardia",  "Límite SCZ–La Guardia (convenio)",  2),
+]
+
 
 def _contabo_uri_desde_env():
     """Lee CONTABO_URI de nodeLab/.env (última aparición no comentada)."""
@@ -166,8 +204,8 @@ _SSL_CTX = None
 _ssl_avisado = False
 
 
-def _fetch(endpoint, base):
-    """GET JSON de un endpoint con reintentos. Devuelve lista o None."""
+def _fetch_raw(endpoint, base):
+    """GET JSON de un endpoint con reintentos. Devuelve el JSON crudo o None."""
     global _SSL_CTX, _ssl_avisado
     url = f"{base}/{quote(endpoint)}"
     ctxs = [None] + ([_SSL_CTX] if _SSL_CTX else [])
@@ -175,8 +213,7 @@ def _fetch(endpoint, base):
         try:
             req = Request(url, headers={"User-Agent": "guiaurbana-sync/1.0"})
             with urlopen(req, timeout=TIMEOUT, context=ctxs[-1]) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            return data if isinstance(data, list) else []
+                return json.loads(r.read().decode("utf-8"))
         except URLError as e:
             es_cert = "CERTIFICATE_VERIFY_FAILED" in str(getattr(e, "reason", e))
             if es_cert and _SSL_CTX is None:
@@ -197,6 +234,14 @@ def _fetch(endpoint, base):
                 print(f"  ERROR {endpoint}: {e}", file=sys.stderr)
                 return None
             time.sleep(2 * intento)
+
+
+def _fetch(endpoint, base):
+    """GET JSON de un endpoint de POIs. Devuelve lista de registros o None."""
+    data = _fetch_raw(endpoint, base)
+    if data is None:
+        return None
+    return data if isinstance(data, list) else []
 
 
 def _s(v):
@@ -258,6 +303,114 @@ def _doc(rec, categoria, subcategoria, endpoint, now):
     return {"fid": fid, "doc": doc}
 
 
+def _geometria_division(data):
+    """Normaliza la respuesta de un endpoint de división administrativa.
+
+    La guía sirve dos formas: un Feature suelto (distrito/N) o una lista con
+    un FeatureCollection (areaUrbana/N, distritoLimite/X). Cuando la colección
+    trae varias partes del mismo tipo (p.ej. 10 MultiLineString del límite
+    conciliado con Cotoca) se fusionan en una sola geometría Multi*.
+
+    Devuelve (geometry, props) o None.
+    """
+    if isinstance(data, list):
+        data = data[0] if data else None
+    if not isinstance(data, dict):
+        return None
+    if data.get("type") == "Feature":
+        feats = [data]
+    elif data.get("type") == "FeatureCollection":
+        feats = [f for f in data.get("features", []) if f.get("geometry")]
+    else:
+        return None
+    if not feats:
+        return None
+    geoms = [f["geometry"] for f in feats]
+    props = feats[0].get("properties") or {}
+    tipos = {g["type"] for g in geoms}
+    if len(geoms) == 1:
+        return geoms[0], props
+    if len(tipos) == 1:
+        t = tipos.pop()
+        if t in ("Polygon", "LineString"):
+            t = "Multi" + t
+            coords = [g["coordinates"] for g in geoms]
+            return {"type": t, "coordinates": coords}, props
+        if t in ("MultiPolygon", "MultiLineString", "MultiPoint"):
+            coords = [c for g in geoms for c in g["coordinates"]]
+            return {"type": t, "coordinates": coords}, props
+    return {"type": "GeometryCollection", "geometries": geoms}, props
+
+
+def _doc_division(capa, endpoint, key, nombre, orden, data, now):
+    item = _geometria_division(data)
+    if not item:
+        return None
+    geometry, props = item
+    # la fuente trae geometrías con auto-intersecciones (dm16/dmi tenía un
+    # salto espurio de ~3 km y un espolón ida-y-vuelta) que Mongo 2dsphere
+    # rechaza con "Can't extract geo keys" — se repara con make_valid y se
+    # descartan los fragmentos puntuales que pueda generar
+    if shape is not None:
+        g = shape(geometry)
+        if not g.is_valid:
+            g = make_valid(g)
+        if g.geom_type == "GeometryCollection":
+            partes = [p for p in g.geoms if "Polygon" in p.geom_type or "LineString" in p.geom_type]
+            g = unary_union(partes) if len(partes) > 1 else (partes[0] if partes else g)
+        geometry = mapping(g)
+    tipo = "linea" if "LineString" in geometry["type"] else "polygon"
+    return {
+        "key": key,
+        "capa": capa,
+        "nombre": nombre,
+        "orden": orden,
+        "tipo": tipo,
+        "geometry": geometry,
+        "props": props,
+        "endpoint": endpoint,
+        "fuente": "guia_urbana",
+        "activo": True,
+        "updatedAt": now,
+    }
+
+
+def _sync_divisiones(args, dst_uri, now):
+    """Modo --divisiones: capas administrativas (polígonos/líneas) → `divisiones`."""
+    ops, previews, errores = [], [], []
+    for capa, endpoint, key, nombre, orden in DIVISIONES:
+        data = _fetch_raw(endpoint, args.base_api)
+        if data is None:
+            errores.append(endpoint)
+            continue
+        doc = _doc_division(capa, endpoint, key, nombre, orden, data, now)
+        if not doc:
+            print(f"  {capa}/{key}: sin geometría (endpoint vacío)")
+            errores.append(endpoint)
+            continue
+        previews.append(doc)
+        ops.append(UpdateOne(
+            {"key": key},
+            {"$set": doc, "$setOnInsert": {"createdAt": now}},
+            upsert=True,
+        ))
+        print(f"  {capa}/{key}: {doc['geometry']['type']}")
+
+    print(f"\ncapas: {len(ops)} | errores: {len(errores)}")
+    for d in previews:
+        print(f"  · {d['key']} | {d['nombre']} | {d['geometry']['type']}")
+    if args.dry_run:
+        print("dry-run: no se escribió nada.")
+        return
+
+    dst = MongoClient(dst_uri)[args.dst_db][args.dst_collection_div]
+    dst.create_index([("key", 1)], unique=True)
+    dst.create_index([("capa", 1)])
+    dst.create_index([("geometry", GEOSPHERE)])
+    r = dst.bulk_write(ops, ordered=False)
+    print(f"divisiones.{args.dst_db}: upserted={r.upserted_count} modified={r.modified_count} matched={r.matched_count}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Guía Urbana GAMSC → equipamientos (Contabo)")
     ap.add_argument("--base-api", default=BASE_API)
@@ -265,6 +418,9 @@ def main():
     ap.add_argument("--dst-mongo-uri", default=None, help="default: CONTABO_URI de nodeLab/.env")
     ap.add_argument("--dst-db", default="test", help="BD destino (producción Contabo = 'test')")
     ap.add_argument("--dst-collection", default="equipamientos")
+    ap.add_argument("--dst-collection-div", default="divisiones")
+    ap.add_argument("--divisiones", action="store_true",
+                    help="sincroniza capas de división administrativa (no POIs)")
     ap.add_argument("--guardar-json", default=None, help="directorio para volcar los JSON crudos")
     ap.add_argument("--dry-run", action="store_true", help="solo muestra qué escribiría")
     args = ap.parse_args()
@@ -278,6 +434,9 @@ def main():
         sys.exit(1)
 
     now = datetime.now(timezone.utc)
+    if args.divisiones:
+        _sync_divisiones(args, dst_uri, now)
+        return
     ops, previews, resumen, errores = [], [], {}, []
     for categoria, endpoint, subcategoria in ENDPOINTS:
         if args.grupo and categoria != args.grupo:
