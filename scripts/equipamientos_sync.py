@@ -72,6 +72,13 @@ def main():
     ap.add_argument("--dst-mongo-uri", default=None, help="default: CONTABO_URI de nodeLab/.env")
     ap.add_argument("--dst-db", default="test", help="BD destino (producción Contabo = 'test')")
     ap.add_argument("--dst-collection", default="equipamientos")
+    ap.add_argument("--found-keyword", default=None,
+                    help="keywords (coma): además de los negocios tageados a la investigación, "
+                         "incluye los que tengan found_keyword en la lista (aunque los haya "
+                         "descubierto otra investigación; investigacion_ID es $setOnInsert)")
+    ap.add_argument("--bbox", default=None,
+                    help="'s,w,n,e' para acotar el barrido (default: bbox del criterio de la "
+                         "investigación; solo aplica con --found-keyword)")
     ap.add_argument("--dry-run", action="store_true", help="solo muestra qué escribiría")
     args = ap.parse_args()
 
@@ -82,9 +89,20 @@ def main():
         sys.exit(1)
     print(f"investigación: {inv.get('nombre')} ({inv['_id']})")
 
-    cursor = src[args.src_collection].find(
-        {"investigacion_ID": inv["_id"], "lat": {"$ne": None}, "lng": {"$ne": None}}
-    )
+    q = {"lat": {"$ne": None}, "lng": {"$ne": None},
+         "$or": [{"investigacion_ID": inv["_id"]}]}
+    if args.found_keyword:
+        kws = [k.strip() for k in args.found_keyword.split(",") if k.strip()]
+        if kws:
+            q["$or"].append({"found_keyword": {"$in": kws}})
+            bb = args.bbox or (inv.get("criterio") or {}).get("bbox")
+            if bb:
+                s, w, n, e = ([float(x) for x in bb.split(",")] if isinstance(bb, str)
+                              else [float(x) for x in bb])
+                q["lat"].update({"$gte": s, "$lte": n})
+                q["lng"].update({"$gte": w, "$lte": e})
+                print(f"barrido por keywords {kws} acotado a bbox s={s} w={w} n={n} e={e}")
+    cursor = src[args.src_collection].find(q)
     negocios = list(cursor)
     if not negocios:
         print("ERROR: la investigación no tiene negocios con coordenadas", file=sys.stderr)
