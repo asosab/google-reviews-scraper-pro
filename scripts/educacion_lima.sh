@@ -39,11 +39,14 @@ HIST="$RUN/educacion_lima.hist"
 PIDF="$RUN/educacion_lima.pid"
 INTENTOS_F="$RUN/educacion_lima.intentos"
 
-# categoria|keywords encontradas que alimentan esa categoría
+# categoria~keywords~regex include (catGoogle+nombre)~regex exclude
+# El nombre domina: exc expulsa lo que pertenece a otra categoría o es ruido
+# (guardería canina, hotel, consultorio...); inc rescata por nombre lo que Google
+# tageó genérico ("Institución educativa" llamada "Guardería X" → guarderia).
 SYNCS=(
-  "guarderia|guardería,nido,cuna jardín,wawa wasi,centro infantil,guarderia"
-  "escuela|colegio,escuela,institución educativa"
-  "universidad|universidad,instituto superior,instituto,facultad"
+  "guarderia~guardería,nido,cuna jardín,wawa wasi,centro infantil,guarderia~guarder|nido|jardín|preescolar|head start|sala infantil|grupo de juego|niñero|hogar de niños|cuna|kinder|infantil|wawa|wasi|inicial|estimulación~canin|\bk9\b|gatos|perrera|mascotas|veterinari|adiestrador|criador|hospedaje|hotel|hostal|jardinero|psicólog|pediatr|médic|salud|hospital|clínica|tienda|bebés|audiológ|neurólog|dentista|fiestas|parque infantil|universit|facultad|instituto|colegio|escuela|liceo|secundaria|primaria|paradero|parada|estación|terminal"
+  "escuela~colegio,escuela,institución educativa~colegio|escuela|institución educativa|centro educativo|centro escolar|educación|instituto de secundaria|k-12|liceo|primaria|secundaria|montessori|\biep\b|i\.e\.~universit|facultad|posgrado|conservatorio|preescolar|jardín|guarder|\bnido|idiomas|inglés|alemán|chino|lenguas|\bartes?\b|música|danza|baile|cocina|natación|taekwondo|deportiv|marciales|vuelo|hostelería|bartender|conducción|manejo|belleza|estética|masajista|enfermería|refuerzo|exámenes|canin|\bk9\b|niñero|head start|ocio infantil|hotel|hostal|hospedaje|restaurante|cafetería|tienda|iglesia|biblioteca|psicólog|médic|salud|hospital|clínica|farmacia|gimnasio|museo|banco|bebés|fiestas|parque infantil|instituto(?! de secundaria)|consejería|ministerio|gobierno|paradero|parada|estación|terminal"
+  "universidad~universidad,instituto superior,instituto,facultad~universit|facultad|posgrado|conservatorio|instituto|escuela de negocios|escuela de estudios superiores|escuela de arquitectura|escuela de ingenier|escuela de derecho|escuela de medicina|escuela de enfermería~instituto de secundaria|instituto para niños|instituto de lenguas|instituto de belleza|residencia|biblioteca|hotel|hostal|hospedaje|canin|\bk9\b|gatos|mascotas|restaurante|cafetería|iglesia|banco|gimnasio|museo|guarder|\bnido|jardín|preescolar|niñero|\binfantil|paradero|parada|estación|terminal"
 )
 
 log()      { local m; m="$(date -Iseconds) $*"; echo "$m" >> "$HIST"; [ -t 1 ] && echo "$m"; }
@@ -114,12 +117,14 @@ run() {
       sync)
         local ok=1
         for spec in "${SYNCS[@]}"; do
-          local cat="${spec%%|*}" kws="${spec#*|}"
+          local cat kws inc exc
+          IFS='~' read -r cat kws inc exc <<< "$spec"
           [ -f "$RUN/edu_sync_$cat.done" ] && continue
           log "sync equipamientos → categoria=$cat"
           if "$APP/.venv/bin/python" scripts/equipamientos_sync.py \
               --investigacion "$NOMBRE" --categoria "$cat" \
-              --found-keyword "$kws" --ciudad Lima >> "$HIST" 2>&1; then
+              --found-keyword "$kws" --cat-google-inc "$inc" \
+              --cat-google-exc "$exc" --podar --ciudad Lima >> "$HIST" 2>&1; then
             touch "$RUN/edu_sync_$cat.done"
           else
             ok=0
@@ -161,7 +166,7 @@ status() {
     echo "celdas F1       : (aún no arranca)"
   fi
   for spec in "${SYNCS[@]}"; do
-    local cat="${spec%%|*}"
+    local cat="${spec%%~*}"
     [ -f "$RUN/edu_sync_$cat.done" ] && echo "sync $cat      : hecho"
   done
   mongosh "$MONGO_LOCAL" --quiet --eval '

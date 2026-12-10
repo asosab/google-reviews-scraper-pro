@@ -21,6 +21,7 @@ El URI de destino por defecto se lee de CONTABO_URI en ../../nodeLab/.env
 """
 import argparse
 import os
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -79,6 +80,16 @@ def main():
     ap.add_argument("--bbox", default=None,
                     help="'s,w,n,e' para acotar el barrido (default: bbox del criterio de la "
                          "investigación; solo aplica con --found-keyword)")
+    ap.add_argument("--cat-google-inc", default=None,
+                    help="regex (i) sobre 'category + nombre' del negocio: solo entran los que "
+                         "matchean (la categoría Google es el tipo real; el nombre rescata los "
+                         "mal tageados, p.ej. cat 'Institución educativa' llamada 'Guardería X')")
+    ap.add_argument("--cat-google-exc", default=None,
+                    help="regex (i) sobre 'category + nombre': excluye los que matchean "
+                         "(p.ej. 'canina|gatos|mascotas' para quitar guarderías de perros)")
+    ap.add_argument("--podar", action="store_true",
+                    help="tras el upsert, borra de (categoria, ciudad, fuente google_maps) los "
+                         "placeId no escritos esta vez — limpia clasificaciones viejas")
     ap.add_argument("--dry-run", action="store_true", help="solo muestra qué escribiría")
     args = ap.parse_args()
 
@@ -119,13 +130,26 @@ def main():
         sys.exit(1)
 
     cat = args.categoria.strip().lower()
+    inc_re = re.compile(args.cat_google_inc, re.I) if args.cat_google_inc else None
+    exc_re = re.compile(args.cat_google_exc, re.I) if args.cat_google_exc else None
     now = datetime.now(timezone.utc)
-    ops, sin_pid, previews = [], 0, []
+    ops, sin_pid, previews, pids_ok = [], 0, [], set()
+    exc_skip = inc_skip = nulos = 0
     for n in negocios:
         pid = n.get("place_id")
         if not pid:
             sin_pid += 1
             continue
+        catg = n.get("category") or ""
+        hay = f"{catg} {n.get('name') or ''}"
+        if exc_re and exc_re.search(hay):
+            exc_skip += 1
+            continue
+        if inc_re and not inc_re.search(hay):
+            inc_skip += 1
+            continue
+        if not catg:
+            nulos += 1
         try:
             lat, lng = float(n["lat"]), float(n["lng"])
         except (TypeError, ValueError):
@@ -156,6 +180,7 @@ def main():
             "updatedAt": now,
         }
         previews.append(doc)
+        pids_ok.add(pid)
         ops.append(UpdateOne(
             {"placeId": pid, "categoria": cat},
             {"$set": doc, "$setOnInsert": {"createdAt": now}},
@@ -163,6 +188,9 @@ def main():
         ))
 
     print(f"negocios leídos: {len(negocios)} | con place_id: {len(ops)} | sin place_id: {sin_pid}")
+    if inc_re or exc_re:
+        print(f"filtro categoriaGoogle: exc={exc_skip} descartados, inc={inc_skip} fuera "
+              f"| category null admitidos por nombre: {nulos}")
     print(f"prior C={C:.3f} (de {len(ratings)} ratings) | m={M_PRIOR} | h3 res {H3_RES}")
     for d in previews[:5]:
         print(f"  · {d['nombre']} | {d['categoriaGoogle']} | rating={d['rating']} n={d['reviews']} score={d['score']} h3={d['h3']}")
@@ -178,6 +206,12 @@ def main():
     dst.create_index([("location", GEOSPHERE)])
     r = dst.bulk_write(ops, ordered=False)
     print(f"equipamientos.{args.dst_db}: upserted={r.upserted_count} modified={r.modified_count} matched={r.matched_count}")
+    if args.podar:
+        r2 = dst.delete_many({
+            "categoria": cat, "ciudad": args.ciudad, "fuente": "google_maps",
+            "placeId": {"$nin": list(pids_ok)},
+        })
+        print(f"poda: {r2.deleted_count} docs '{cat}'/{args.ciudad} fuera del lote eliminados")
     total = dst.count_documents({"categoria": cat})
     print(f"total '{cat}' en colección: {total}")
 
