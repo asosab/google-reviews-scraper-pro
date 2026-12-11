@@ -87,9 +87,19 @@ def main():
     ap.add_argument("--cat-google-exc", default=None,
                     help="regex (i) sobre 'category + nombre': excluye los que matchean "
                          "(p.ej. 'canina|gatos|mascotas' para quitar guarderías de perros)")
+    ap.add_argument("--cat-google-exc2", default=None,
+                    help="regex (i) SOLO sobre category: para términos que excluyen como "
+                         "tipo Google pero no como nombre propio (p.ej. 'Escuela de música' "
+                         "sí, 'Colegio Música Andina' no)")
     ap.add_argument("--podar", action="store_true",
                     help="tras el upsert, borra de (categoria, ciudad, fuente google_maps) los "
                          "placeId no escritos esta vez — limpia clasificaciones viejas")
+    ap.add_argument("--toda-bbox", action="store_true",
+                    help="pool = TODOS los negocios del bbox (ignora investigacion_ID y "
+                         "found_keyword): la clasificación la hacen solo los filtros "
+                         "cat-google. Necesario porque found_keyword se reescribe con el "
+                         "último keyword que encontró el lugar y los colegios quedan "
+                         "tageados 'universidad'/'instituto'")
     ap.add_argument("--dry-run", action="store_true", help="solo muestra qué escribiría")
     args = ap.parse_args()
 
@@ -102,17 +112,20 @@ def main():
 
     q = {"lat": {"$ne": None}, "lng": {"$ne": None},
          "$or": [{"investigacion_ID": inv["_id"]}]}
-    if args.found_keyword:
-        kws = [k.strip() for k in args.found_keyword.split(",") if k.strip()]
+    if args.found_keyword or args.toda_bbox:
+        kws = [k.strip() for k in (args.found_keyword or "").split(",") if k.strip()]
         if kws:
             q["$or"].append({"found_keyword": {"$in": kws}})
-            bb = args.bbox or (inv.get("criterio") or {}).get("bbox")
-            if bb:
-                s, w, n, e = ([float(x) for x in bb.split(",")] if isinstance(bb, str)
-                              else [float(x) for x in bb])
-                q["lat"].update({"$gte": s, "$lte": n})
-                q["lng"].update({"$gte": w, "$lte": e})
-                print(f"barrido por keywords {kws} acotado a bbox s={s} w={w} n={n} e={e}")
+        bb = args.bbox or (inv.get("criterio") or {}).get("bbox")
+        if bb:
+            s, w, n, e = ([float(x) for x in bb.split(",")] if isinstance(bb, str)
+                          else [float(x) for x in bb])
+            q["lat"].update({"$gte": s, "$lte": n})
+            q["lng"].update({"$gte": w, "$lte": e})
+            print(f"barrido acotado a bbox s={s} w={w} n={n} e={e}")
+        if args.toda_bbox:
+            del q["$or"]
+            print("modo toda-bbox: pool = todos los negocios del bbox")
     cursor = src[args.src_collection].find(q)
     negocios = list(cursor)
     if not negocios:
@@ -132,6 +145,7 @@ def main():
     cat = args.categoria.strip().lower()
     inc_re = re.compile(args.cat_google_inc, re.I) if args.cat_google_inc else None
     exc_re = re.compile(args.cat_google_exc, re.I) if args.cat_google_exc else None
+    exc2_re = re.compile(args.cat_google_exc2, re.I) if args.cat_google_exc2 else None
     now = datetime.now(timezone.utc)
     ops, sin_pid, previews, pids_ok = [], 0, [], set()
     exc_skip = inc_skip = nulos = 0
@@ -143,6 +157,9 @@ def main():
         catg = n.get("category") or ""
         hay = f"{catg} {n.get('name') or ''}"
         if exc_re and exc_re.search(hay):
+            exc_skip += 1
+            continue
+        if exc2_re and catg and exc2_re.search(catg):
             exc_skip += 1
             continue
         if inc_re and not inc_re.search(hay):
