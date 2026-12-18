@@ -23,6 +23,7 @@ import argparse
 import os
 import re
 import sys
+import unicodedata
 from datetime import datetime, timezone
 
 import h3
@@ -51,6 +52,62 @@ def _contabo_uri_desde_env():
     except OSError:
         pass
     return uri
+
+
+def _norm(s):
+    """minúsculas + sin tildes, igual que _norm de equipamientoTaxonomia.js."""
+    s = (s or "").lower()
+    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn").strip()
+
+
+def _cargar_catalogo(db):
+    """Lee `equipamiento_categorias` (catálogo canónico, editable en caliente)
+    y lo prepara para canonizar: aliases exactos/bucket + patrones por orden.
+    Misma precedencia que equipamientoTaxonomia.js:
+    alias exacto → patronNombre → patronGoogle → alias bucket → otro."""
+    exacto, bucket, patrones = {}, {}, []
+    for d in db["equipamiento_categorias"].find({"activo": {"$ne": False}}):
+        for a in d.get("aliases") or []:
+            if not a or not a.get("fuente"):
+                continue
+            key = (a["fuente"], a.get("categoria") or "")
+            if a.get("subcategoria"):
+                exacto[(*key, a["subcategoria"])] = d
+            else:
+                bucket.setdefault(key, d)
+        for campo in ("patronNombre", "patronGoogle"):
+            p = d.get(campo)
+            if p:
+                try:
+                    patrones.append((campo, re.compile(p, re.I), d, d.get("orden", 100)))
+                except re.error:
+                    print(f"  [warn] patrón inválido {d.get('grupo')}/{d.get('sub')}")
+    patrones.sort(key=lambda x: x[3])
+    return exacto, bucket, patrones
+
+
+def _canonizar(doc, reglas):
+    """doc con fuente/categoria/subcategoria/categoriaGoogle/nombre
+    → (grupo, sub, via)."""
+    exacto, bucket, patrones = reglas
+    f, c, s = doc.get("fuente") or "", doc.get("categoria") or "", doc.get("subcategoria") or ""
+    if s and (f, c, s) in exacto:
+        d = exacto[(f, c, s)]
+        return d["grupo"], d["sub"], "alias"
+    nombre = _norm(doc.get("nombre"))
+    if nombre:
+        for campo, re_p, d, _o in patrones:
+            if campo == "patronNombre" and re_p.search(nombre):
+                return d["grupo"], d["sub"], "patronNombre"
+    catg = _norm(doc.get("categoriaGoogle"))
+    if catg:
+        for campo, re_p, d, _o in patrones:
+            if campo == "patronGoogle" and re_p.search(catg):
+                return d["grupo"], d["sub"], "patronGoogle"
+    if (f, c) in bucket:
+        d = bucket[(f, c)]
+        return d["grupo"], d["sub"], "bucket"
+    return "otro", "otro", "ninguna"
 
 
 def _resolver_investigacion(col, ref):
@@ -141,6 +198,8 @@ def main():
     if not dst_uri:
         print("ERROR: sin --dst-mongo-uri ni CONTABO_URI en nodeLab/.env", file=sys.stderr)
         sys.exit(1)
+    dst_db = MongoClient(dst_uri)[args.dst_db]
+    reglas = _cargar_catalogo(dst_db)
 
     cat = args.categoria.strip().lower()
     inc_re = re.compile(args.cat_google_inc, re.I) if args.cat_google_inc else None
@@ -196,6 +255,11 @@ def main():
             "activo": True,
             "updatedAt": now,
         }
+        g, s, via = _canonizar(doc, reglas)
+        doc["categoriaCanon"], doc["subcategoriaCanon"] = g, s
+        if via == "ninguna":
+            print(f"  [canon sin mapeo] {doc['categoriaGoogle'] or '-'} | {doc['nombre']}"
+                  f"  → registrar alias/patrón en equipamiento_categorias")
         previews.append(doc)
         pids_ok.add(pid)
         ops.append(UpdateOne(
@@ -215,7 +279,7 @@ def main():
         print("dry-run: no se escribió nada.")
         return
 
-    dst = MongoClient(dst_uri)[args.dst_db][args.dst_collection]
+    dst = dst_db[args.dst_collection]
     dst.create_index([("placeId", 1), ("categoria", 1)], unique=True, sparse=True)
     dst.create_index([("categoria", 1)])
     dst.create_index([("h3", 1)])
