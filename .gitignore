@@ -129,3 +129,6 @@ scripts/dental_scz/
 # Estado local de service.sh
 googleReviews.pid
 googleReviews.cmd
+
+# runtime (pids, logs, estados)
+.run/
